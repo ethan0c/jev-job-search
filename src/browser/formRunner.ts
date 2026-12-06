@@ -15,7 +15,8 @@ import { applyUrlFor, greenhouseFallbackUrl, type Job } from "../jobs/normalize.
 import type { Profile } from "../profile/schema.js";
 import { loadMemory, recallExact, recallForm, recallSameFields, recallSimilar, remember, saveMemory, type Recalled } from "../answers/memory.js";
 import { contextFingerprint, resolveOpenFields, type OpenField, type Resolution } from "../answers/resolve.js";
-import type { QueueEntry } from "../jobs/queue.js";
+import { loadQueue, MAYBE_SENT, type QueueEntry } from "../jobs/queue.js";
+import { amendPlan, type Amendment } from "./amend.js";
 import { closeTab, ensureBrowser, newTab, Page, sleep } from "./cdp.js";
 import { candidateOptions, closestOptions, readDropdownOptions } from "./dropdowns.js";
 import { applyFills, clearBox, TYPED_KINDS, uploadFile, type FillGuide } from "./fill.js";
@@ -599,6 +600,44 @@ export async function setValues(profile: Profile, jobId: string, fills: Fill[]):
     const failed = await applyFills(page, fills, profile);
     const values = await shownValues(page, fills.map((f) => f.selector));
     return { failed, shown: Object.fromEntries(fills.map((f, i) => [f.selector, values[i] ?? ""])) };
+  } finally {
+    page.close();
+  }
+}
+
+/**
+ * Writes the person's own answers into a filled form from a review screen, records them in the plan
+ * so the submit guard compares the page with what the person chose, reads the page back and decides
+ * readiness as a fill does. A form that may already be sent is never touched.
+ */
+export async function amendJob(profile: Profile, jobId: string, amendments: Amendment[]): Promise<{ report: FillReport; refused: { selector: string; why: string }[]; failed: { selector: string; why: string }[] }> {
+  const entry = loadQueue().entries.find((e) => e.job.id === jobId);
+  if (entry && MAYBE_SENT.includes(entry.status)) throw new Error(`${jobId} may already be with the employer (${entry.status}). Nothing was changed.`);
+  const r = loadReport(jobId);
+  if (r.state !== "filled") throw new Error(`${jobId} has no filled form to change: ${r.reason ?? r.state}`);
+  if (r.sent) throw new Error(`${jobId} was already sent. Nothing was changed.`);
+  const { dump: d, plan: before } = loadPlan(jobId);
+  const { plan, resolution, refused, applied } = amendPlan(before, r.resolution, amendments);
+  if (!applied.length) return { report: r, refused, failed: [] };
+  const page = await pageFor(jobId);
+  try {
+    const failedRaw = await applyFills(page, applied.map((a) => ({ selector: a.selector, kind: a.kind, value: a.value, ...(a.optionLabel ? { picked: a.optionLabel } : {}) })), profile);
+    savePlan(jobId, d, plan);
+    const read = await readBack(page, d, plan, failedRaw);
+    // Fields the writer answered keep that mark; the ones the person set say so.
+    const mine = new Set(applied.map((a) => a.selector));
+    const fields = read.fields.map((f, i) => {
+      const p = plan.fields[i];
+      return { ...f, action: p && mine.has(p.selector) ? "you" : r.fields[i]?.action ?? f.action };
+    });
+    // A form held for review only because questions were open is settled once the person answered them and the page is clean. A skip verdict stays.
+    const settled = resolution && resolution.verdict === "needs_review" ? { ...resolution, verdict: "ready" as const, reason: "you answered the open questions in review" } : resolution;
+    const next: Omit<FillReport, "ready"> = { ...r, ...read, fields, ...(settled ? { resolution: settled } : {}) };
+    const clean = isReady(next);
+    const verdictOk = (settled?.verdict ?? "ready") === "ready";
+    // The verdict is moved to ready only when the page really is clean; otherwise the old one stands.
+    const kept = clean ? next : { ...next, ...(resolution ? { resolution } : {}) };
+    return { report: saveReport({ ...kept, ready: clean && verdictOk }), refused, failed: failedRaw };
   } finally {
     page.close();
   }

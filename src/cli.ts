@@ -10,7 +10,8 @@ import path from "node:path";
 import { Command } from "commander";
 import { contextFingerprint } from "./answers/resolve.js";
 import { loadMemory, prune, saveMemory } from "./answers/memory.js";
-import { inspect, setValues } from "./browser/formRunner.js";
+import { amendJob, inspect, setValues } from "./browser/formRunner.js";
+import { Amendments } from "./browser/amend.js";
 import { loadReport, type Fill, type FillReport } from "./browser/report.js";
 import { closeJobTab, loadSession, pageFor } from "./browser/session.js";
 import { clearBrowsingData, closeTab, ensureBrowser, listTargets, newTab, Page, sleep } from "./browser/cdp.js";
@@ -695,6 +696,19 @@ program
   .action(async (id: string, o: { values: string }) => {
     const fills = JSON.parse(readFileSync(o.values, "utf8")) as Fill[];
     console.log(JSON.stringify(await setValues(loadProfile(), id, fills), null, 2));
+  });
+
+program
+  .command("amend <id>")
+  .description("Write answers you chose in a review screen into a filled form, record them as yours so the form is checked against them, and read the form back. Work authorization is refused here: it comes from your profile")
+  .requiredOption("--values <file>", "JSON array of { selector, kind, value, optionLabel }")
+  .option("--json")
+  .action(async (id: string, o: { values: string; json?: boolean }) => {
+    const amendments = Amendments.parse(JSON.parse(readFileSync(o.values, "utf8")));
+    const out = await inRun("amend", () => amendJob(loadProfile(), id, amendments));
+    if (o.json) return console.log(JSON.stringify({ ready: out.report.ready, refused: out.refused, failed: out.report.failed, missingRequired: out.report.missingRequired, fields: out.report.fields }, null, 2));
+    for (const x of out.refused) console.log(`refused  ${x.selector}: ${x.why}`);
+    printFill(out.report);
   });
 
 program
